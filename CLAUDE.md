@@ -14,7 +14,7 @@ Do not push to GitHub unless the user explicitly asks. When the user
 asks to push, run:
   git add .
   git commit -m "[brief description of what was built or changed]"
-  git push origin main
+  git push origin HEAD:main
 
 Then confirm: "Pushed to GitHub. Changes will be live on GitHub Pages 
 in a minute or two."

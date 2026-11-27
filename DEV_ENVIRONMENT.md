@@ -317,7 +317,7 @@ GitHub Pages. No build step required — it's static HTML.
 Claude Code handles deployment — just say "push" and it will:
   git add .
   git commit -m "describe what was built"
-  git push origin main
+  git push origin HEAD:main
 
 ---
 

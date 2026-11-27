@@ -53,8 +53,7 @@ ops-toolkit/
 │   ├── write-jobs.html               # read-only write-job status/history
 │   ├── aligni-write-executor-spec.md
 │   ├── aligni-introspect-spec.md
-│   ├── mcp-server-spec.md
-│   └── bom-importer-spec.md          # tombstone → superseded by write executor
+│   └── mcp-server-spec.md
 └── assets/
 ```
 

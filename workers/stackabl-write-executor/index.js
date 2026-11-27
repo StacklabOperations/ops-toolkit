@@ -27,8 +27,11 @@ const MAX_RATE_RETRIES = 3;       // matches retired bom-importer behaviour
 
 // Aligni rejects queries with complexity > 10,000, computed roughly as the
 // product of connection page sizes × leaf fields (measured live 2026-07-11).
-// Assembly lookups (nested revisions × subparts) cost ~2,500 each with the
-// bounds below; component lookups are trivial. Chunks sized to stay under cap.
+// Assembly lookups (nested revisions × bomItems) cost ~2,600 each with the
+// bounds below (re-measured 2026-11-27 after the subparts → bomItems rename:
+// bomItems(first: 30) pushed 3 aliases to 11,421). Component lookups are
+// trivial. Chunks sized to stay under cap; BOM pages beyond the first are
+// fetched separately (completeBomItems).
 const ASSEMBLY_CHUNK = 3;
 const COMPONENT_CHUNK = 40;
 const JOBS_LIST_LIMIT = 20;       // GET /jobs returns at most this many
@@ -216,12 +219,21 @@ function findByName(list, name) {
 // ── Batched part lookups (dry run) ─────────────────────────────────────────────
 // GraphQL aliases collapse many MPN lookups into one Aligni call. Connection
 // bounds keep each alias under the complexity cap; an eq filter returns at
-// most one part, so parts(first: 1) is lossless. Dry-run bounds (20 revisions,
-// 30 subparts) only limit plan display — execution re-reads each part fresh
-// with the wider single-part shape below.
+// most one part, so parts(first: 1) is lossless. Each revision carries only the
+// FIRST page of its bomItems; completeBomItems() pages the rest (and asserts the
+// count) for the draft/active revisions that matter. Execution re-reads each
+// part fresh with the wider single-part shape below.
+//
+// Aligni renamed subparts → bomItems (field, types, mutations, inputs) —
+// observed 2026-11-27. BomItem.position is the 1-indexed BOM sort order;
+// pages come back in id order, so lines are sorted by position after paging.
+const BOM_FIRST_PAGE = 20;
+const BOM_PAGE_SIZE = 100;
+const BOM_ITEM_FIELDS = `totalCount pageInfo { hasNextPage endCursor }
+  nodes { id position quantity noLoad designator childPart { manufacturerPn } }`;
 const ASSEMBLY_SHAPE = `nodes { id partNumber manufacturerPn
   revisions(first: 20) { nodes { id revisionName status active
-    subparts(first: 30) { nodes { id quantity childPart { manufacturerPn } } } } } }`;
+    bomItems(first: ${BOM_FIRST_PAGE}) { ${BOM_ITEM_FIELDS} } } } }`;
 
 const COMPONENT_SHAPE = `nodes { id partNumber manufacturerPn
   activeRevision { id revisionName } }`;
@@ -238,6 +250,14 @@ function truncate(s, n = 60) { s = String(s ?? ''); return s.length > n ? s.slic
 function fmtOldNew(oldV, newV) {
   const o = oldV == null || oldV === '' ? '(unset)' : `"${truncate(oldV)}"`;
   return `${o} → "${truncate(newV)}"`;
+}
+// One BOM line for the plan. Existing lines always show noLoad when true; new
+// lines show noLoad only when the job set it explicitly (absent = Aligni default).
+function fmtBomLine(l, { newLine = false } = {}) {
+  let t = `${l.position != null ? l.position + '. ' : ''}${l.manufacturerPn} ×${l.quantity}`;
+  if (l.designator) t += ` [${l.designator}]`;
+  if (newLine ? l.noLoad != null : l.noLoad) t += ` noLoad ${l.noLoad}`;
+  return t;
 }
 
 async function batchLookup(env, state, mpns, shape, chunkSize) {
@@ -259,7 +279,36 @@ async function batchLookup(env, state, mpns, shape, chunkSize) {
 // bounds than the batched shape; a single part stays well under the cap.
 const EXEC_ASSEMBLY_SHAPE = `nodes { id partNumber manufacturerPn
   revisions(first: 40) { nodes { id revisionName status active
-    subparts(first: 60) { nodes { id quantity childPart { manufacturerPn } } } } } }`;
+    bomItems(first: ${BOM_FIRST_PAGE}) { ${BOM_ITEM_FIELDS} } } } }`;
+
+// Completes a revision's bomItems in place: pages beyond the inline first page
+// via partRevision(id), asserts fetched == totalCount (throws BOM_INCOMPLETE
+// rather than act on a short BOM), and sorts by position. Returns the lines.
+// Each extra page is one rate-limited call (aligni() enforces RATE_DELAY_MS).
+async function completeBomItems(env, state, rev) {
+  if (!rev) return [];
+  if (rev._bomComplete) return rev.bomItems.nodes;
+  let conn = rev.bomItems;
+  const items = [...(conn?.nodes ?? [])];
+  const total = conn?.totalCount ?? items.length;
+  while (conn?.pageInfo?.hasNextPage) {
+    const data = await aligni(env, state, `{
+      partRevision(id: "${esc(rev.id)}") {
+        bomItems(first: ${BOM_PAGE_SIZE}, after: "${esc(conn.pageInfo.endCursor)}") { ${BOM_ITEM_FIELDS} }
+      }
+    }`);
+    conn = data.partRevision?.bomItems;
+    if (!conn) break;
+    items.push(...(conn.nodes ?? []));
+  }
+  if (items.length !== total) {
+    throw { code: 'BOM_INCOMPLETE', message: `BOM read for revision ${rev.revisionName ?? rev.id} incomplete: fetched ${items.length} of ${total} lines. Refusing to act on a partial BOM.` };
+  }
+  items.sort((a, b) => (a.position ?? 1e9) - (b.position ?? 1e9));
+  rev.bomItems = { totalCount: total, nodes: items };
+  rev._bomComplete = true;
+  return items;
+}
 
 async function lookupAssembly(env, state, mpn) {
   const data = await aligni(env, state, `{
@@ -288,16 +337,22 @@ const M_PART_CREATE = `mutation($input: PartCreateInput!) {
     errors
   } }`;
 
+// NOTE: partRevisionCreate's `copySubparts` ARGUMENT was NOT renamed when the
+// rest of subparts → bomItems was (introspected 2026-11-27: still
+// copySubparts: Boolean, default true). If Aligni later renames/removes it,
+// ensureDraft(copyExistingBom) breaks here — re-introspect partRevisionCreate.
 const M_REV_CREATE = `mutation($sourceId: ID!, $input: PartRevisionCreateInput!, $copy: Boolean) {
   partRevisionCreate(sourcePartRevisionId: $sourceId, partRevisionInput: $input, copySubparts: $copy) {
     partRevision { id revisionName status } errors
   } }`;
 
-const M_SUBPART_CREATE = `mutation($input: SubpartInput!) {
-  subpartCreate(subpartInput: $input) { subpart { id } errors } }`;
+// bomItem* payloads: { bomItem, errors: [String!]! } — test errors?.length,
+// never truthiness (an empty array is truthy).
+const M_BOM_ITEM_CREATE = `mutation($input: BomItemInput!) {
+  bomItemCreate(bomItemInput: $input) { bomItem { id } errors } }`;
 
-const M_SUBPART_DELETE = `mutation($id: ID!) {
-  subpartDelete(subpartId: $id) { errors } }`;
+const M_BOM_ITEM_DELETE = `mutation($id: ID!) {
+  bomItemDelete(bomItemId: $id) { errors } }`;
 
 const M_REV_RELEASE = `mutation($id: ID!) {
   partRevisionRelease(partRevisionId: $id, partRevisionReleaseInput: { revisionActive: true }) {
@@ -326,6 +381,35 @@ function classifyMutationError(errs) {
     return { code: 'SUBSCRIPTION_LIMIT', message: msg };
   }
   return { code: 'ALIGNI_ERROR', message: msg };
+}
+
+// bomItemCreate/Update/Delete on a RELEASED parent revision fail with an
+// authorization error, which reads like a token problem. Reclassify it.
+const AUTH_ERR_RE = /not authori[sz]ed|unauthori[sz]ed|forbidden|permission|access denied/i;
+function bomEditError(msg) {
+  if (AUTH_ERR_RE.test(msg)) {
+    return { code: 'REVISION_RELEASED', message: `Cannot edit BOM: parent revision is released (BOM lines can only be changed on a draft revision). Aligni said: ${msg}` };
+  }
+  return null;
+}
+
+// Runs a bomItem mutation. Returns { payload } or { error }. Authorization
+// failures (thrown as top-level GraphQL errors or returned in payload.errors)
+// become REVISION_RELEASED; rate limits and other infra throws propagate.
+async function bomItemMutation(env, state, mutation, variables, key) {
+  let data;
+  try { data = await aligni(env, state, mutation, variables); }
+  catch (e) {
+    const rel = e && e.code !== 'RATE_LIMITED' ? bomEditError(e.message || '') : null;
+    if (rel) return { error: rel };
+    throw e;
+  }
+  const payload = data[key];
+  if (!payload) return { error: { code: 'ALIGNI_ERROR', message: `${key} returned no payload.` } };
+  if (payload.errors?.length) {
+    return { error: bomEditError(payload.errors.join('; ')) || classifyMutationError(payload.errors) };
+  }
+  return { payload };
 }
 
 // ── Job validation + dry run ───────────────────────────────────────────────────
@@ -363,6 +447,8 @@ function structuralErrors(job) {
         if (!ln || !ln.manufacturerPn) errs.push(`${tag}: lines[${k}] needs manufacturerPn.`);
         const q = Number(ln?.quantity);
         if (!(q > 0)) errs.push(`${tag}: lines[${k}] (${ln?.manufacturerPn ?? '?'}) needs quantity > 0.`);
+        if (ln?.noLoad != null && typeof ln.noLoad !== 'boolean')
+          errs.push(`${tag}: lines[${k}] (${ln?.manufacturerPn ?? '?'}) noLoad must be true or false when given.`);
       });
     }
     if (op.op === 'updatePart') {
@@ -456,18 +542,40 @@ async function dryRun(env, job) {
     };
   }
 
+  // Full BOMs (paged, position-sorted) for the draft and active revisions of
+  // parts whose BOM this job touches — the plan shows the current lines.
+  const bomTargets = new Set(job.operations
+    .filter((o) => o.op === 'addSubparts' || o.op === 'ensureDraft').map((o) => o.manufacturerPn));
+  for (const mpn of bomTargets) {
+    const revs = assemblies[mpn]?.revisions?.nodes ?? [];
+    for (const rev of revs) {
+      if (rev.active || (rev.status || '').toUpperCase() === 'DRAFT') await completeBomItems(env, state, rev);
+    }
+  }
+  const toSimLines = (rev) => (rev?.bomItems?.nodes ?? []).map((bi) => ({
+    position: bi.position ?? null,
+    manufacturerPn: bi.childPart?.manufacturerPn ?? '?',
+    quantity: bi.quantity,
+    designator: bi.designator ?? null,
+    noLoad: bi.noLoad === true,
+  }));
+
   // Simulated walk, op by op, producing the plain-English plan.
-  const sim = {}; // mpn → { exists, willBeCreated, hasDraft, draftLabel, released, opFailed }
+  // mpn → { exists, willBeCreated, hasDraft, draftLabel, draftLines, activeLines, activeRevName }
+  const sim = {};
   for (const [mpn, node] of Object.entries(assemblies)) {
     if (!node) { sim[mpn] = { exists: false }; continue; }
     const revs = node.revisions?.nodes ?? [];
     const draft = revs.find((r) => (r.status || '').toUpperCase() === 'DRAFT');
+    const active = revs.find((r) => r.active);
     sim[mpn] = {
       exists: true,
       partNumber: node.partNumber,
       hasDraft: !!draft,
       draftLabel: draft ? `draft revision ${draft.revisionName}` : null,
-      draftLineCount: draft ? (draft.subparts?.nodes?.length ?? 0) : 0,
+      draftLines: draft ? toSimLines(draft) : [],
+      activeLines: active ? toSimLines(active) : [],
+      activeRevName: active?.revisionName ?? null,
       allRevs: revs,
     };
   }
@@ -510,6 +618,7 @@ async function dryRun(env, job) {
             `. Aligni will assign the next part number.`;
           s.exists = true; s.willBeCreated = true; s.hasDraft = true;
           s.draftLabel = 'the new part’s initial revision';
+          s.draftLines = []; s.activeLines = []; s.activeRevName = null;
         }
       }
     } else if (!s.exists && !s.willBeCreated) {
@@ -520,12 +629,18 @@ async function dryRun(env, job) {
         entry.action = `${mpn}: ${s.draftLabel} will be reused — no new revision needed.`;
       } else {
         const nextName = s.allRevs ? nextRevName(s.allRevs) : 'next';
-        entry.action = `${mpn} has no draft (currently released) — a new draft revision ${nextName} will be created${op.copyExistingBom ? ', copying the existing BOM' : ''}.`;
+        const nCopy = (s.activeLines || []).length;
+        entry.action = `${mpn} has no draft (currently released) — a new draft revision ${nextName} will be created${op.copyExistingBom ? `, copying the existing BOM (${nCopy} line${nCopy === 1 ? '' : 's'})` : ''}.`;
         s.hasDraft = true; s.draftLabel = `new draft revision ${nextName}`;
+        s.draftLines = op.copyExistingBom ? (s.activeLines || []).map((l) => ({ ...l })) : [];
       }
     } else if (op.op === 'addSubparts') {
       const lines = op.lines || [];
-      estimatedCalls += 1 + lines.length + (op.replaceExisting ? (s.draftLineCount || 0) : 0);
+      // Lines the executor will remove: the draft's current lines (replaceExisting
+      // only removes from an EXISTING draft — an auto-created draft starts empty
+      // unless copyExistingBom copies the active BOM, and those copies are kept).
+      let removable = s.hasDraft ? (s.draftLines || []) : [];
+      estimatedCalls += 1 + lines.length + (op.replaceExisting ? removable.length : 0);
       const missing = [...new Set(lines.map((l) => l.manufacturerPn)
         .filter((m) => !createdInJob.has(m) && !components[m]))];
       if (missing.length) {
@@ -537,21 +652,46 @@ async function dryRun(env, job) {
           const nextName = s.allRevs ? nextRevName(s.allRevs) : 'next';
           where = `a new draft revision ${nextName} (created automatically — part is currently released)`;
           s.hasDraft = true; s.draftLabel = `new draft revision ${nextName}`;
+          s.draftLines = op.copyExistingBom ? (s.activeLines || []).map((l) => ({ ...l })) : [];
+          removable = [];
           estimatedCalls += 1;
         }
-        const replacing = op.replaceExisting && s.draftLineCount
-          ? ` after removing the ${s.draftLineCount} existing line${s.draftLineCount > 1 ? 's' : ''}`
+        const replacing = op.replaceExisting && removable.length
+          ? ` after removing the ${removable.length} existing line${removable.length > 1 ? 's' : ''}`
           : (op.replaceExisting ? ' (nothing existing to remove)' : '');
         const inJobComps = lines.filter((l) => createdInJob.has(l.manufacturerPn)).length;
         entry.action = `${mpn}: add ${lines.length} BOM line${lines.length > 1 ? 's' : ''} onto ${where}${replacing}. All components resolved` +
           (inJobComps ? ` (${inJobComps} created earlier in this job)` : '') + '.';
-        s.draftLineCount = op.replaceExisting ? lines.length : (s.draftLineCount || 0) + lines.length;
+
+        // Per-line detail for the plan text.
+        const details = [];
+        if (op.replaceExisting && removable.length) {
+          details.push(`Lines removed from ${where} (${removable.length}):`);
+          removable.forEach((l) => details.push(`  − ${fmtBomLine(l)}`));
+        }
+        if (op.replaceExisting && s.activeLines?.length && !(removable.length)) {
+          details.push(`Active revision ${s.activeRevName} BOM, superseded when this draft is released (${s.activeLines.length}):`);
+          s.activeLines.forEach((l) => details.push(`  · ${fmtBomLine(l)}`));
+        }
+        details.push(`Lines added (${lines.length}):`);
+        lines.forEach((l, k) => details.push(`  + ${fmtBomLine({
+          position: k + 1, manufacturerPn: l.manufacturerPn, quantity: Number(l.quantity),
+          designator: l.designator ?? null, noLoad: l.noLoad,
+        }, { newLine: true })}`));
+        entry.details = details;
+
+        const added = lines.map((l) => ({ manufacturerPn: l.manufacturerPn, quantity: Number(l.quantity), designator: l.designator ?? null, noLoad: l.noLoad === true }));
+        const kept = op.replaceExisting
+          ? (s.draftLines || []).filter((l) => !removable.includes(l))
+          : (s.draftLines || []);
+        s.draftLines = [...kept, ...added];
       }
     } else if (op.op === 'releaseRevision') {
       estimatedCalls += 1;
       if (s.hasDraft) {
         entry.action = `${mpn}: release ${s.draftLabel} and set it as the active revision.`;
-        s.hasDraft = false; s.draftLabel = null;
+        s.activeLines = s.draftLines || []; s.activeRevName = s.draftLabel;
+        s.hasDraft = false; s.draftLabel = null; s.draftLines = [];
       } else {
         entry.action = `${mpn}: no draft is expected to exist at this point — release will be skipped.`;
       }
@@ -626,6 +766,7 @@ function planSummaryText(job, dry) {
   lines.push(`Dry-run plan for "${job.jobName}" — ${job.operations.length} operation${job.operations.length > 1 ? 's' : ''}, estimated ~${dry.estimatedMinutes} min to execute (rate-limited at ${RATE_DELAY_MS / 1000}s per Aligni call).`);
   dry.plan.forEach((p) => {
     lines.push(`${p.index + 1}. ${p.error ? '✗ PROBLEM — ' + p.error : p.action}`);
+    if (!p.error && p.details?.length) p.details.forEach((d) => lines.push(`     ${d}`));
   });
   if (dry.valid) {
     lines.push('No writes have been made. Review the plan, then execute the job to run it unattended.');
@@ -826,21 +967,25 @@ async function execAddSubparts(env, op, ctx) {
   const r = await resolveDraft(env, state, mpn, op, writes);
   if (r.error) return { result: { status: 'failed', message: 'No draft revision available for BOM edit.', error: r.error }, refsDelta: {}, state, writes };
 
+  // Full current draft BOM (paged; throws BOM_INCOMPLETE rather than plan
+  // removals / duplicate checks against a short list). A draft created just now
+  // by resolveDraft is not in r.part — it has no lines unless copied, and
+  // copied lines are never removed (same as before the bomItems rename).
   const draftRev = (r.part.revisions?.nodes ?? []).find((x) => x.id === r.draftRevId);
-  let existingLines = draftRev?.subparts?.nodes ?? [];
+  let existingLines = draftRev ? await completeBomItems(env, state, draftRev) : [];
 
   const lineResults = [];
   let failed = 0;
 
   if (op.replaceExisting && !r.created) {
-    for (const sp of existingLines) {
-      const data = await aligni(env, state, M_SUBPART_DELETE, { id: sp.id });
-      if (data.subpartDelete.errors?.length) {
+    for (const bi of existingLines) {
+      const res = await bomItemMutation(env, state, M_BOM_ITEM_DELETE, { id: bi.id }, 'bomItemDelete');
+      if (res.error) {
         failed++;
-        lineResults.push({ manufacturerPn: sp.childPart?.manufacturerPn ?? '?', action: 'remove', status: 'failed', error: classifyMutationError(data.subpartDelete.errors) });
+        lineResults.push({ manufacturerPn: bi.childPart?.manufacturerPn ?? '?', action: 'remove', status: 'failed', error: res.error });
       } else {
-        writes.push(`subpartDelete ${sp.childPart?.manufacturerPn ?? sp.id} (was qty ${sp.quantity})`);
-        lineResults.push({ manufacturerPn: sp.childPart?.manufacturerPn ?? '?', action: 'remove', status: 'success' });
+        writes.push(`bomItemDelete ${bi.childPart?.manufacturerPn ?? bi.id} (was qty ${bi.quantity}${bi.noLoad ? ', noLoad' : ''})`);
+        lineResults.push({ manufacturerPn: bi.childPart?.manufacturerPn ?? '?', action: 'remove', status: 'success' });
       }
     }
     existingLines = [];
@@ -850,9 +995,11 @@ async function execAddSubparts(env, op, ctx) {
     const compMpn = line.manufacturerPn;
     const qty = Number(line.quantity);
 
-    // Idempotency: skip a line that is already on the draft with this quantity.
-    const dup = existingLines.find((sp) =>
-      sp.childPart?.manufacturerPn === compMpn && Math.abs((sp.quantity ?? 0) - qty) < 1e-9);
+    // Idempotency: skip a line that is already on the draft with this quantity
+    // (and, when the job sets noLoad, the same No Load flag).
+    const dup = existingLines.find((bi) =>
+      bi.childPart?.manufacturerPn === compMpn && Math.abs((bi.quantity ?? 0) - qty) < 1e-9
+      && (line.noLoad == null || (bi.noLoad === true) === line.noLoad));
     if (dup) {
       lineResults.push({ manufacturerPn: compMpn, quantity: qty, action: 'add', status: 'skipped', message: 'already present with this quantity' });
       continue;
@@ -865,21 +1012,23 @@ async function execAddSubparts(env, op, ctx) {
       continue;
     }
 
+    // BomItemInput. noLoad is omitted when absent (Aligni defaults false).
     const input = {
-      partRevisionId: r.draftRevId,
-      subpartPartRevisionId: compRevId,
+      parentPartRevisionId: r.draftRevId,
+      childPartRevisionId: compRevId,
       quantity: qty,
       ...(line.buildSequence != null ? { buildSequence: parseInt(line.buildSequence) } : {}),
       ...(line.designator != null ? { designator: String(line.designator) } : {}),
       ...(line.comment != null ? { comment: String(line.comment) } : {}),
+      ...(line.noLoad != null ? { noLoad: line.noLoad === true } : {}),
     };
-    const data = await aligni(env, state, M_SUBPART_CREATE, { input });
-    if (data.subpartCreate.errors?.length) {
+    const res = await bomItemMutation(env, state, M_BOM_ITEM_CREATE, { input }, 'bomItemCreate');
+    if (res.error) {
       failed++;
-      lineResults.push({ manufacturerPn: compMpn, quantity: qty, action: 'add', status: 'failed', error: classifyMutationError(data.subpartCreate.errors) });
+      lineResults.push({ manufacturerPn: compMpn, quantity: qty, action: 'add', status: 'failed', error: res.error });
     } else {
-      writes.push(`subpartCreate ${compMpn} ×${qty} on ${mpn} rev ${r.draftRevName} → ${data.subpartCreate.subpart?.id}`);
-      lineResults.push({ manufacturerPn: compMpn, quantity: qty, action: 'add', status: 'success' });
+      writes.push(`bomItemCreate ${compMpn} ×${qty}${line.noLoad != null ? ` noLoad ${line.noLoad}` : ''} on ${mpn} rev ${r.draftRevName} → ${res.payload.bomItem?.id}`);
+      lineResults.push({ manufacturerPn: compMpn, quantity: qty, action: 'add', status: 'success', ...(line.noLoad != null ? { noLoad: line.noLoad } : {}) });
     }
   }
 

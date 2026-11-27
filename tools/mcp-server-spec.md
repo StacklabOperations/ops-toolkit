@@ -210,7 +210,15 @@ filter matches the **"Collection" (COL) custom parameter** value, consistent wit
 ### 2. `get_part`
 
 **Description:** Full part detail including active revision, custom parameters, and
-single-level BOM (subparts of the active revision only — no recursion).
+single-level BOM (bomItems of the active revision only — no recursion).
+
+> **Schema change 2026-11-27.** Aligni renamed `subparts` → `bomItems`; the old
+> query failed with "Field 'subparts' doesn't exist on type 'PartRevision'".
+> Contract unchanged apart from two ADDITIVE fields per BOM line: `position`
+> (1-indexed BOM order) and `noLoad` (boolean; `null` from Aligni → `false`).
+> The tool now pages the full BOM (Aligni's default page size is 10 — the old
+> read silently dropped lines 11+), asserts lines fetched == `totalCount`
+> (returns `BOM_INCOMPLETE` rather than a short BOM), and sorts by `position`.
 
 **Input schema:**
 ```json
@@ -226,7 +234,7 @@ At least one of `manufacturerPn` or `partNumber` is required.
 
 **Aligni GraphQL:**
 ```graphql
-parts(filters: [{field: "manufacturerPn", value: {eq: "$mpn"}}]) {
+parts(first: 1, filters: [{field: "manufacturerPn", value: {eq: "$mpn"}}]) {
   nodes {
     partNumber manufacturerPn
     partType { name }
@@ -234,19 +242,28 @@ parts(filters: [{field: "manufacturerPn", value: {eq: "$mpn"}}]) {
     customParameters { nodes { name value } }   # PART-level — not the revision
     unit { name }
     activeRevision {
-      revisionName status comment description
-      subparts { nodes {
-        quantity designator comment
-        childPart {
-          partNumber manufacturerPn
-          partType { name }
-          activeRevision { revisionName }
+      id revisionName status comment description
+      bomItems(first: 100) {
+        totalCount pageInfo { hasNextPage endCursor }
+        nodes {
+          id position quantity designator comment noLoad
+          childPart {
+            partNumber manufacturerPn
+            partType { name }
+            activeRevision { revisionName }
+          }
         }
-      }}
+      }
     }
   }
 }
+# further pages (rare): partRevision(id: $revId) { bomItems(first: 100, after: $cursor) { ...same } }
 ```
+`parts(first: 1, …)` is required: without it the default page size ×
+`bomItems(first: 100)` measured 13,422 complexity (cap 10,000).
+
+Output BOM line: `{ position, quantity, designator, comment, noLoad, partNumber,
+manufacturerPn, partType, revisionName }`.
 Filter field for partNumber lookup: `{field: "partNumber", value: {eq: "..."}}`.
 Note: `manufacturerPn` filter is confirmed working. `partNumber` filter uses the same
 pattern and should work but was not separately verified in production — flag in DEVSUM.
@@ -641,7 +658,7 @@ Long-term fix if collisions become real: centralized Durable Object rate limiter
 3. `wrangler secret put ALIGNI_TOKEN` — same value as `stackabl-aligni-proxy`
 4. `wrangler secret put EXECUTOR_API_KEY` — same value as `stackabl-write-executor` (write tools)
 5. Confirm the `[[services]]` binding to `stackabl-write-executor` is present in `wrangler.toml`
-6. `wrangler deploy`
+6. `npx wrangler deploy`
 7. Add to Claude.ai: Settings → Integrations → Add custom integration → `https://stackabl-mcp.operations-dae.workers.dev/mcp`
 8. Complete OAuth consent flow
 9. Test all 10 tools with live data (7 read + 3 write-job)

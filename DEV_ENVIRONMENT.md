@@ -17,9 +17,14 @@ deployment process, and standard build pattern.
 - Select /Users/jordan/ops-toolkit as the working directory
 - Claude Code will auto-pull from GitHub at the start of each session
   and wait for you to say "push" before sending changes back
+- Sessions usually run in a git worktree on a `claude/...` branch with no
+  upstream, so a bare `git pull` fails there. Instead: `git fetch origin` and
+  confirm the branch is based on `origin/main`. To push, commit on the branch
+  and run `git push origin HEAD:main` — a bare `git push origin main` from a
+  worktree pushes the (possibly stale) local `main`, not the session's work.
 
-You never need to touch Terminal — Claude Code handles 
-git pull and git push from inside the session.
+You rarely need Terminal — Claude Code handles git from inside the session.
+The one exception is the Cloudflare login (see MCP Server → Deploying / updating).
 
 ---
 
@@ -84,7 +89,25 @@ Worker source code lives at worker/worker.js in this repo.
 - Cut disc parts: part type "Sheet-Cut Profile", UOM each
 - Operations: part type "Operations General", UOM each
 - BOMs are called "Part Lists" in Aligni — BOM line items are called 
-  "subparts" in the GraphQL API (not "part list items")
+  "bomItems" in the GraphQL API (type `BomItem`; not "part list items")
+- Aligni renamed subparts → bomItems (field, types, mutations, inputs) — observed
+  2026-11-27. Renamed 2026-07-09, old names removed after 2026-10-20 (source:
+  docs.aligni.com/api/v3-changelog). Mapping: `PartRevision.subparts` →
+  `PartRevision.bomItems`; `subpartCreate/Update/Delete` →
+  `bomItemCreate/Update/Delete`; `SubpartInput` → `BomItemInput`;
+  `partRevisionId` → `parentPartRevisionId`; `subpartPartRevisionId` →
+  `childPartRevisionId`. EXCEPTION: `partRevisionCreate`'s `copySubparts`
+  argument was NOT renamed (still `copySubparts: Boolean`, default true, as of
+  2026-11-27) — re-introspect if ensureDraft(copyExistingBom) starts failing.
+- `PartRevision.bomItems` is a paged connection with a DEFAULT PAGE SIZE OF 10.
+  An unpaged read silently drops lines 11+. Page with first/after until
+  `pageInfo.hasNextPage` is false, assert fetched == `totalCount`, and sort by
+  `BomItem.position` (1-indexed BOM order — pages come back in id order).
+  Next page: `partRevision(id) { bomItems(first, after) }`.
+- `BomItem.noLoad` reads back `null` when never set (Aligni default = false).
+- `PartRevision.parentBomItems` is where-used (not used by any tool yet).
+- bomItemUpdate / bomItemDelete on a RELEASED revision fail with an
+  authorization error — it means "parent revision is released", not a token problem.
 - Part must be in DRAFT revision state to edit its BOM
 - Revision names are integers as strings: "1", "2", "3" — when creating 
   a new revision scan ALL revisions (not just active) to find the true 
@@ -102,10 +125,13 @@ Worker source code lives at worker/worker.js in this repo.
   Available operators: eq, gt, lt, gte, lte, in, notIn
   No contains/cont operator exists — name searches must fetch all records 
   and filter client-side (in the Worker)
-- errors field on all mutation payloads is a String scalar — query as 
-  errors not errors { message }
-- subpartCreate requires the component's revision ID not the part ID 
-  (subpartPartRevisionId field)
+- errors field on mutation payloads is a list of strings, `[String!]!` — query
+  as `errors` (no sub-selection), and test `errors?.length`, never truthiness
+  (an empty array is truthy in JS). bomItem* mutation payloads return errors as
+  a list, not a String (re-confirmed by introspection 2026-11-27 for bomItem*,
+  partCreate, partUpdate, partRevisionCreate/Release/Update).
+- bomItemCreate requires the component's revision ID not the part ID 
+  (childPartRevisionId field)
 - partRevisionActivate does not exist — activation is done via 
   revisionActive: true on PartRevisionReleaseInput when calling 
   partRevisionRelease — this releases and activates in one call
@@ -122,13 +148,18 @@ Worker source code lives at worker/worker.js in this repo.
 
 ### GraphQL operations reference — parts & BOM (confirmed working)
 - parts(filters) query: lookup by manufacturerPn; returns part ID, 
-  partNumber, all revisions with status/active/subparts
-- subpartDelete(subpartId): removes an existing BOM line item
-- partRevisionCreate(sourcePartRevisionId, partRevisionInput): creates 
+  partNumber, all revisions with status/active/bomItems
+- bomItemDelete(bomItemId): removes an existing BOM line item
+- partRevisionCreate(sourcePartRevisionId, partRevisionInput, copySubparts): creates 
   new draft from a released revision; input fields revisionName, 
-  revisionReason
-- subpartCreate(subpartInput): adds a BOM line; requires partRevisionId 
-  (assembly revision) + subpartPartRevisionId (component active revision)
+  revisionReason; copySubparts (Boolean, default true) copies the source BOM
+- bomItemCreate(bomItemInput: BomItemInput): adds a BOM line; requires
+  parentPartRevisionId (assembly draft revision) + childPartRevisionId
+  (component active revision) + quantity (Float); optional designator, noLoad,
+  comment, buildSequence. Payload { bomItem, errors }.
+- bomItemUpdate(bomItemId, bomItemInput: BomItemUpdateInput): all fields
+  optional (childPartRevisionId, quantity, designator, noLoad, comment,
+  buildSequence). Not used by any tool yet.
 - partRevisionRelease(partRevisionId, partRevisionReleaseInput): releases 
   a draft; use revisionActive: true to simultaneously set as active
 - partUpdate(partId, partInput: PartInput): part-level edits — customParameters,
@@ -318,8 +349,13 @@ After `wrangler deploy`, Claude.ai needs a tool list refresh before new tools ap
 ### Deploying / updating
 ```
 cd workers/stackabl-mcp
-wrangler deploy
+npx wrangler deploy
 ```
+Same for `workers/stackabl-write-executor`. wrangler is not installed
+globally — always use `npx wrangler`. If it reports "Not logged in" / token
+expired, run `npx wrangler login` yourself in a terminal (it opens a browser
+OAuth page; Claude Code can't complete it non-interactively). Last done
+2026-11-27 with wrangler 4.169.0.
 Secrets: `ALIGNI_TOKEN` (same value as `stackabl-aligni-proxy`).
 KV namespace `MCP_AUTH` must be created and IDs filled in `wrangler.toml` before first deploy.
 
@@ -327,7 +363,7 @@ KV namespace `MCP_AUTH` must be created and IDs filled in `wrangler.toml` before
 | Tool | What it does |
 |------|-------------|
 | `search_parts` | Substring search across MPN, revision description, revision comment |
-| `get_part` | Full part detail: revision, custom params, single-level BOM |
+| `get_part` | Full part detail: revision, custom params, single-level BOM. Pages the full BOM (no 10-line cap) and returns position + noLoad per line, in position order (2026-11-27) |
 | `get_inventory` | Live on-hand / available quantities with location breakdown |
 | `search_vendors` | Vendor name search |
 | `get_vendor` | Full vendor detail with contacts |

@@ -277,6 +277,43 @@ async function toolSearchParts(args, token) {
   }));
 }
 
+// ── BOM items (Aligni renamed subparts → bomItems; observed 2026-11-27) ──────
+// PartRevision.bomItems is a paged connection (default page size 10 — an
+// unpaged read silently truncates). Pages come back in id order, not BOM
+// order, so results are sorted by `position` (1-indexed).
+const BOM_PAGE_SIZE = 100;
+const BOM_ITEMS_SELECTION = `totalCount pageInfo { hasNextPage endCursor }
+  nodes {
+    id position quantity designator comment noLoad
+    childPart {
+      partNumber manufacturerPn
+      partType { name }
+      activeRevision { revisionName }
+    }
+  }`;
+
+// Completes a bomItems connection whose first page was fetched inline.
+// Throws BOM_INCOMPLETE rather than return a short BOM.
+async function fetchAllBomItems(token, revisionId, firstPage) {
+  let conn = firstPage;
+  const items = [...(conn?.nodes ?? [])];
+  const total = conn?.totalCount ?? items.length;
+  while (conn?.pageInfo?.hasNextPage) {
+    const data = await aligniGql(token, `{
+      partRevision(id: "${esc(revisionId)}") {
+        bomItems(first: ${BOM_PAGE_SIZE}, after: "${esc(conn.pageInfo.endCursor)}") { ${BOM_ITEMS_SELECTION} }
+      }
+    }`);
+    conn = data.partRevision?.bomItems;
+    if (!conn) break;
+    items.push(...(conn.nodes ?? []));
+  }
+  if (items.length !== total) {
+    throw { code: 'BOM_INCOMPLETE', message: `BOM read incomplete: fetched ${items.length} of ${total} BOM lines. Not returning a partial BOM — retry.` };
+  }
+  return items.sort((a, b) => (a.position ?? 1e9) - (b.position ?? 1e9));
+}
+
 async function toolGetPart(args, token) {
   const { manufacturerPn, partNumber } = args;
   if (!manufacturerPn && !partNumber) {
@@ -287,8 +324,11 @@ async function toolGetPart(args, token) {
     ? `filters: [{field: "manufacturerPn", value: {eq: "${esc(manufacturerPn)}"}}]`
     : `filters: [{field: "partNumber", value: {eq: "${esc(partNumber)}"}}]`;
 
+  // parts(first: 1): an eq filter on MPN / part number matches at most one part,
+  // and without it the default page size × bomItems(first: 100) exceeds
+  // Aligni's 10,000 complexity cap (measured 13,422 on 2026-11-27).
   const query = `{
-    parts(${filterClause}) {
+    parts(first: 1, ${filterClause}) {
       nodes {
         partNumber manufacturerPn
         partType { name }
@@ -297,14 +337,8 @@ async function toolGetPart(args, token) {
         unit { name }
         activeRevision {
           revisionName status comment description
-          subparts { nodes {
-            quantity designator comment
-            childPart {
-              partNumber manufacturerPn
-              partType { name }
-              activeRevision { revisionName }
-            }
-          }}
+          id
+          bomItems(first: ${BOM_PAGE_SIZE}) { ${BOM_ITEMS_SELECTION} }
         }
       }
     }
@@ -317,6 +351,8 @@ async function toolGetPart(args, token) {
   }
 
   const rev = part.activeRevision || {};
+  // Full BOM: page beyond the first page, assert completeness, sort by position.
+  const bomItems = rev.id ? await fetchAllBomItems(token, rev.id, rev.bomItems) : [];
   return {
     partNumber:      part.partNumber,
     manufacturerPn:  part.manufacturerPn,
@@ -336,14 +372,17 @@ async function toolGetPart(args, token) {
       comment:         rev.comment ?? null,
       description:     rev.description ?? null,
     },
-    bom: (rev.subparts?.nodes ?? []).map(sp => ({
-      quantity:      sp.quantity,
-      designator:    sp.designator ?? null,
-      comment:       sp.comment ?? null,
-      partNumber:    sp.childPart?.partNumber ?? null,
-      manufacturerPn: sp.childPart?.manufacturerPn ?? null,
-      partType:      sp.childPart?.partType?.name ?? null,
-      revisionName:  sp.childPart?.activeRevision?.revisionName ?? null,
+    bom: bomItems.map(bi => ({
+      position:      bi.position ?? null,
+      quantity:      bi.quantity,
+      designator:    bi.designator ?? null,
+      comment:       bi.comment ?? null,
+      // Aligni returns null when No Load was never set; its documented default is false.
+      noLoad:        bi.noLoad === true,
+      partNumber:    bi.childPart?.partNumber ?? null,
+      manufacturerPn: bi.childPart?.manufacturerPn ?? null,
+      partType:      bi.childPart?.partType?.name ?? null,
+      revisionName:  bi.childPart?.activeRevision?.revisionName ?? null,
     })),
   };
 }
@@ -616,7 +655,7 @@ const TOOLS = [
   },
   {
     name: 'get_part',
-    description: 'Get full part details: active revision info, custom parameters (Thickness, Colour/Sheen, etc.), and single-level BOM. Look up by manufacturer part number (preferred) or numeric part number.',
+    description: 'Get full part details: active revision info, custom parameters (Thickness, Colour/Sheen, etc.), and the full single-level BOM in position order (each line: position, quantity, designator, comment, noLoad, component part). Look up by manufacturer part number (preferred) or numeric part number.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -691,7 +730,7 @@ const TOOLS = [
         jobName: { type: 'string', description: 'Short human label for this job, e.g. "GP-A-OPEN family BOMs"' },
         operations: {
           type: 'array',
-          description: 'Ordered list of operations. Each item: {op: "createPart", manufacturerPn, partType, unit, manufacturer, description?, comment?, revisionName?, customParameters?: [{name, value}], manufacturedHere?} | {op: "ensureDraft", manufacturerPn, revisionReason?, copyExistingBom?} | {op: "addSubparts", manufacturerPn, replaceExisting?, lines: [{manufacturerPn, quantity, buildSequence?, designator?, comment?}]} | {op: "releaseRevision", manufacturerPn} | {op: "updatePart", manufacturerPn, description?, comment?, customParameters?: [{name, value}], newManufacturerPn?}. updatePart edits only the fields present (partial update — absent fields are never touched or blanked); description/comment edit the active revision in place with no revision bump; customParameters are part-level; newManufacturerPn renames the part.',
+          description: 'Ordered list of operations. Each item: {op: "createPart", manufacturerPn, partType, unit, manufacturer, description?, comment?, revisionName?, customParameters?: [{name, value}], manufacturedHere?} | {op: "ensureDraft", manufacturerPn, revisionReason?, copyExistingBom?} | {op: "addSubparts", manufacturerPn, replaceExisting?, lines: [{manufacturerPn, quantity, buildSequence?, designator?, comment?, noLoad?}]} | {op: "releaseRevision", manufacturerPn} | {op: "updatePart", manufacturerPn, description?, comment?, customParameters?: [{name, value}], newManufacturerPn?}. updatePart edits only the fields present (partial update — absent fields are never touched or blanked); description/comment edit the active revision in place with no revision bump; customParameters are part-level; newManufacturerPn renames the part.',
           items: { type: 'object' },
         },
       },

@@ -7,7 +7,11 @@ Read DEV_ENVIRONMENT.md before doing anything in this repo.
 ## DEFAULT BEHAVIOUR
 
 At the start of every session, before doing anything else:
-1. Run `git pull` to get the latest changes from GitHub
+1. Run `git fetch origin`, then `git merge --ff-only origin/main` to bring
+   the current branch up to date with GitHub. (Sessions usually run in a
+   worktree branch with no upstream, where a bare `git pull` fails.) If the
+   merge refuses because the branch has diverged from main, stop and tell
+   the user instead of forcing anything.
 2. Confirm to the user: "Pulled latest from GitHub. Ready to work."
 
 Do not push to GitHub unless the user explicitly asks. When the user 

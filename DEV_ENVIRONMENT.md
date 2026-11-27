@@ -18,8 +18,9 @@ deployment process, and standard build pattern.
 - Claude Code will auto-pull from GitHub at the start of each session
   and wait for you to say "push" before sending changes back
 - Sessions usually run in a git worktree on a `claude/...` branch with no
-  upstream, so a bare `git pull` fails there. Instead: `git fetch origin` and
-  confirm the branch is based on `origin/main`. To push, commit on the branch
+  upstream, so a bare `git pull` fails there. Instead: `git fetch origin`
+  then `git merge --ff-only origin/main` (stop if it refuses — the branch has
+  diverged). To push, commit on the branch
   and run `git push origin HEAD:main` — a bare `git push origin main` from a
   worktree pushes the (possibly stale) local `main`, not the session's work.
 
